@@ -31,14 +31,29 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
     lazy var window: UIWindow? = UIWindow(frame: UIScreen.main.bounds)
     
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey : Any]? = nil) -> Bool {
-        let viewController = ViewController(style: .plain)
-        let navigationController = UINavigationController(rootViewController: viewController)
-        self.window?.rootViewController = navigationController
-        self.window?.makeKeyAndVisible()
-        
         configureAppearance()
         
+        // On iOS 13+ the window is created by SceneDelegate.
+        if #available(iOS 13.0, *) {
+            return true
+        }
+        
+        self.window?.rootViewController = AppDelegate.makeRootViewController()
+        self.window?.makeKeyAndVisible()
+        
         return true
+    }
+    
+    static func makeRootViewController() -> UIViewController {
+        let viewController = ViewController(style: .plain)
+        return UINavigationController(rootViewController: viewController)
+    }
+    
+    @available(iOS 13.0, *)
+    func application(_ application: UIApplication, configurationForConnecting connectingSceneSession: UISceneSession, options: UIScene.ConnectionOptions) -> UISceneConfiguration {
+        let configuration = UISceneConfiguration(name: "Default Configuration", sessionRole: connectingSceneSession.role)
+        configuration.delegateClass = SceneDelegate.self
+        return configuration
     }
     
     private func configureAppearance() {
@@ -73,3 +88,20 @@ extension UIColor {
     
 }
 
+
+// MARK: - Scene
+
+@available(iOS 13.0, *)
+class SceneDelegate: UIResponder, UIWindowSceneDelegate {
+    
+    var window: UIWindow?
+    
+    func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options connectionOptions: UIScene.ConnectionOptions) {
+        guard let windowScene = scene as? UIWindowScene else { return }
+        let window = UIWindow(windowScene: windowScene)
+        window.rootViewController = AppDelegate.makeRootViewController()
+        window.makeKeyAndVisible()
+        self.window = window
+    }
+    
+}

@@ -60,6 +60,11 @@ class ViewController: UITableViewController {
     }
     
     @objc
+    private func handleCenterReferenceToggled() {
+        ToastManager.shared.centerReference = ToastManager.shared.centerReference == .bounds ? .safeArea : .bounds
+    }
+    
+    @objc
     private func handleQueueToggled() {
         ToastManager.shared.isQueueEnabled = !ToastManager.shared.isQueueEnabled
     }
@@ -75,7 +80,7 @@ extension ViewController {
     
     override func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
         if section == 0 {
-            return 2
+            return 3
         } else {
             return 11
         }
@@ -114,6 +119,18 @@ extension ViewController {
                     cell?.textLabel?.font = UIFont.systemFont(ofSize: 16.0)
                 }
                 cell?.textLabel?.text = "Tap to dismiss"
+            } else if indexPath.row == 2 {
+                if cell == nil {
+                    cell = UITableViewCell(style: .default, reuseIdentifier: ReuseIdentifiers.switchCellId)
+                    let safeAreaSwitch = UISwitch()
+                    safeAreaSwitch.onTintColor = .darkBlue
+                    safeAreaSwitch.isOn = ToastManager.shared.centerReference == .safeArea
+                    safeAreaSwitch.addTarget(self, action: #selector(ViewController.handleCenterReferenceToggled), for: .valueChanged)
+                    cell?.accessoryView = safeAreaSwitch
+                    cell?.selectionStyle = .none
+                    cell?.textLabel?.font = UIFont.systemFont(ofSize: 16.0)
+                }
+                cell?.textLabel?.text = "Center in safe area"
             } else {
                 if cell == nil {
                     cell = UITableViewCell(style: .default, reuseIdentifier: ReuseIdentifiers.switchCellId)

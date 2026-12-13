@@ -49,6 +49,8 @@ public extension UIView {
         static var activeToasts = malloc(1)
         static var activityView = malloc(1)
         static var queue = malloc(1)
+        static var position = malloc(1)
+        static var layoutTracker = malloc(1)
     }
     
     /**
@@ -61,6 +63,50 @@ public extension UIView {
         
         init(_ completion: ((Bool) -> Void)?) {
             self.completion = completion
+        }
+    }
+    
+    /**
+     Remembers the `ToastPosition` a toast was presented with, so it can be
+     re-positioned when the superview's bounds or safe area change (rotation,
+     split view, foldable devices opening/closing, ...).
+     */
+    private class ToastPositionWrapper {
+        let position: ToastPosition
+        
+        init(_ position: ToastPosition) {
+            self.position = position
+        }
+    }
+    
+    /**
+     An invisible view that fills the superview and reports layout and
+     safe area changes. Extensions can't override `layoutSubviews`, so this
+     is used to keep toasts positioned correctly.
+     */
+    private class ToastLayoutTracker: UIView {
+        var onChange: (() -> Void)?
+        
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            isUserInteractionEnabled = false
+            isAccessibilityElement = false
+            backgroundColor = .clear
+            autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        }
+        
+        required init?(coder aDecoder: NSCoder) {
+            fatalError("not used")
+        }
+        
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            onChange?()
+        }
+        
+        override func safeAreaInsetsDidChange() {
+            super.safeAreaInsetsDidChange()
+            onChange?()
         }
     }
     
@@ -151,7 +197,8 @@ public extension UIView {
      */
     func showToast(_ toast: UIView, duration: TimeInterval = ToastManager.shared.duration, position: ToastPosition = ToastManager.shared.position, completion: ((_ didTap: Bool) -> Void)? = nil) {
         let point = position.centerPoint(forToast: toast, inSuperview: self)
-        showToast(toast, duration: duration, point: point, completion: completion)
+        objc_setAssociatedObject(toast, &ToastKeys.position, ToastPositionWrapper(position), .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+        enqueueToast(toast, duration: duration, point: point, completion: completion)
     }
     
     /**
@@ -166,6 +213,12 @@ public extension UIView {
      didTap will be `true` if the toast view was dismissed from a tap.
      */
     func showToast(_ toast: UIView, duration: TimeInterval = ToastManager.shared.duration, point: CGPoint, completion: ((_ didTap: Bool) -> Void)? = nil) {
+        // A fixed point was requested, so the toast must not follow position changes.
+        objc_setAssociatedObject(toast, &ToastKeys.position, nil, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+        enqueueToast(toast, duration: duration, point: point, completion: completion)
+    }
+    
+    private func enqueueToast(_ toast: UIView, duration: TimeInterval, point: CGPoint, completion: ((_ didTap: Bool) -> Void)?) {
         objc_setAssociatedObject(toast, &ToastKeys.completion, ToastCompletionWrapper(completion), .OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         
         if ToastManager.shared.isQueueEnabled, activeToasts.count > 0 {
@@ -256,6 +309,7 @@ public extension UIView {
         
         let toast = createToastActivityView()
         let point = position.centerPoint(forToast: toast, inSuperview: self)
+        objc_setAssociatedObject(toast, &ToastKeys.position, ToastPositionWrapper(position), .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
         makeToastActivity(toast, point: point)
     }
     
@@ -289,6 +343,7 @@ public extension UIView {
             }) { _ in
                 toast.removeFromSuperview()
                 objc_setAssociatedObject(self, &ToastKeys.activityView, nil, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+                self.removeToastLayoutTrackerIfIdle()
             }
         }
     }
@@ -311,6 +366,7 @@ public extension UIView {
         objc_setAssociatedObject(self, &ToastKeys.activityView, toast, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
         
         self.addSubview(toast)
+        installToastLayoutTracker()
         
         UIView.animate(withDuration: ToastManager.shared.style.fadeDuration, delay: 0.0, options: .curveEaseOut, animations: {
             toast.alpha = 1.0
@@ -356,6 +412,7 @@ public extension UIView {
         
         activeToasts.add(toast)
         self.addSubview(toast)
+        installToastLayoutTracker()
 
         let timer = Timer(timeInterval: duration, target: self, selector: #selector(UIView.toastTimerDidFinish(_:)), userInfo: toast, repeats: false)
         objc_setAssociatedObject(toast, &ToastKeys.timer, timer, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
@@ -380,6 +437,7 @@ public extension UIView {
         }) { _ in
             toast.removeFromSuperview()
             self.activeToasts.remove(toast)
+            self.removeToastLayoutTrackerIfIdle()
             
             if let wrapper = objc_getAssociatedObject(toast, &ToastKeys.completion) as? ToastCompletionWrapper, let completion = wrapper.completion {
                 completion(fromTap)
@@ -387,8 +445,48 @@ public extension UIView {
             
             if let nextToast = self.queue.firstObject as? UIView, let duration = objc_getAssociatedObject(nextToast, &ToastKeys.duration) as? NSNumber, let point = objc_getAssociatedObject(nextToast, &ToastKeys.point) as? NSValue {
                 self.queue.removeObject(at: 0)
-                self.showToast(nextToast, duration: duration.doubleValue, point: point.cgPointValue)
+                var nextPoint = point.cgPointValue
+                if let wrapper = objc_getAssociatedObject(nextToast, &ToastKeys.position) as? ToastPositionWrapper {
+                    // The layout may have changed while the toast was waiting in the queue.
+                    nextPoint = wrapper.position.centerPoint(forToast: nextToast, inSuperview: self)
+                }
+                self.showToast(nextToast, duration: duration.doubleValue, point: nextPoint)
             }
+        }
+    }
+    
+    // MARK: - Layout Tracking
+    
+    private func installToastLayoutTracker() {
+        guard objc_getAssociatedObject(self, &ToastKeys.layoutTracker) == nil else { return }
+        
+        let tracker = ToastLayoutTracker(frame: bounds)
+        tracker.onChange = { [weak self] in
+            self?.repositionToasts()
+        }
+        objc_setAssociatedObject(self, &ToastKeys.layoutTracker, tracker, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+        insertSubview(tracker, at: 0)
+    }
+    
+    private func removeToastLayoutTrackerIfIdle() {
+        guard !isShowingToast(), let tracker = objc_getAssociatedObject(self, &ToastKeys.layoutTracker) as? UIView else { return }
+        tracker.removeFromSuperview()
+        objc_setAssociatedObject(self, &ToastKeys.layoutTracker, nil, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+    }
+    
+    /**
+     Re-centers toasts that were presented with a `ToastPosition` after the
+     superview's bounds or safe area changed (e.g. a foldable device opening or closing).
+     */
+    private func repositionToasts() {
+        var toasts = activeToasts.compactMap { $0 as? UIView }
+        if let activity = objc_getAssociatedObject(self, &ToastKeys.activityView) as? UIView {
+            toasts.append(activity)
+        }
+        
+        for toast in toasts {
+            guard let wrapper = objc_getAssociatedObject(toast, &ToastKeys.position) as? ToastPositionWrapper else { continue }
+            toast.center = wrapper.position.centerPoint(forToast: toast, inSuperview: self)
         }
     }
     
@@ -758,6 +856,15 @@ public class ToastManager {
      */
     public var position: ToastPosition = .bottom
     
+    /**
+     Chooses whether toasts are centered on the full view bounds (`.bounds`)
+     or on the view's safe area (`.safeArea`). Applies to the horizontal
+     center of every position and to the vertical center of `.center`.
+     Default is `.bounds`.
+     
+     */
+    public var centerReference: ToastCenterReference = .bounds
+    
 }
 
 // MARK: - ToastPosition
@@ -774,15 +881,34 @@ public enum ToastPosition {
         let topPadding: CGFloat = ToastManager.shared.style.verticalPadding + superview.csSafeAreaInsets.top
         let bottomPadding: CGFloat = ToastManager.shared.style.verticalPadding + superview.csSafeAreaInsets.bottom
         
+        // The rect whose center is used as the reference for centering.
+        let referenceRect: CGRect
+        switch ToastManager.shared.centerReference {
+        case .bounds:
+            referenceRect = superview.bounds
+        case .safeArea:
+            referenceRect = superview.bounds.inset(by: superview.csSafeAreaInsets)
+        }
+        
         switch self {
         case let .top(padding):
-            return CGPoint(x: superview.bounds.size.width / 2.0, y: (toast.frame.size.height / 2.0) + topPadding + padding)
+            return CGPoint(x: referenceRect.midX, y: (toast.frame.size.height / 2.0) + topPadding + padding)
         case .center:
-            return CGPoint(x: superview.bounds.size.width / 2.0, y: superview.bounds.size.height / 2.0)
+            return CGPoint(x: referenceRect.midX, y: referenceRect.midY)
         case let .bottom(padding):
-            return CGPoint(x: superview.bounds.size.width / 2.0, y: (superview.bounds.size.height - (toast.frame.size.height / 2.0)) - bottomPadding - padding)
+            return CGPoint(x: referenceRect.midX, y: (superview.bounds.size.height - (toast.frame.size.height / 2.0)) - bottomPadding - padding)
         }
     }
+}
+
+/**
+ Defines which rect is used as the reference when centering a toast.
+ */
+public enum ToastCenterReference {
+    /// Center of the superview's full bounds (default).
+    case bounds
+    /// Center of the superview's safe area.
+    case safeArea
 }
 
 // MARK: - Private UIView Extensions
